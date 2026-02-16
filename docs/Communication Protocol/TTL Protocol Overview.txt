@@ -1,0 +1,127 @@
+Overview: 
+The Jikong Battery Management System is capable of using multiple hardware communication protocols that can be configured through the Jikong App. The 
+structure of data frames exchanged differ for each medium of communication implemented with only RS485 and Serial sharing the same protocol packet structure. 
+Protocols allowed for by the BMS are:
+    -CAN 
+    -MODBUS
+    -RS485
+    -Serial 
+    -Bluetooth 
+
+Below describes the frame structure and communication protocol used for RS485/Serial communications over the "GPS" port on the BMS.
+
+Hardware connection:
+
+                    UART-TTL
+    ┌──────────┐                ┌─────────┐
+    │          │<----- RX ----->│         │
+    │  JK-BMS  │<----- TX ----->│ ESP32   │
+    │(GPS Port)│<----- GND ---->│         │<-- 3.3V
+    │          │                │         │<-- GND
+    └──────────┘                └─────────┘
+
+    # UART-TTL socket (4 Pin, JST 1.25mm pitch)
+    ┌─── ─────── ────┐
+    │                │
+    │ O   O   O   O  │
+    │GND  RX  TX VBAT│
+    └────────────────┘
+    │   │   │    |____ Battery Pack Voltage
+    │   │   └─── GPIO17 (`rx_pin`)
+    │   └─────── GPIO16 (`tx_pin`)
+    └─────────── GND
+    
+    **beware of the VBAT pin as it has very high voltage and will destroy and MCU connected to it
+
+Frame Structure (Serial/RS485):
+Frames going into and out of the BMS have the same over all structure. Where data is expressed through multiple bytes Big Endian formatting is used.
+
+    Example Big Endian:
+
+        (32 bit hex) (decimal number)
+        0x12345678 = 305419896 
+
+        As binary this is:
+        Hex:     1    2    3    4    5    6    7    8
+        Binary: 0001 0010 0011 0100 0101 0110 0111 1000   **Each hex digit = 4 bits
+
+        Grouped into 4 bytes: 
+        Byte 0      Byte 1      Byte 2      Byte 3
+        00010010    00110100    01010110    01111000
+        0x12        0x34        0x56        0x78
+
+        Formatting to go into data frame:
+
+        +--------+--------+--------+--------+   **LSB = least significant bit
+        |  0x12  |  0x34  |  0x56  |  0x78  |
+        +--------+--------+--------+--------+   ** MSB = most significant bit
+
+        MSB -->                       <-- LSB
+        
+The overall structure Jikong Frames is shown below:
+
+[Start Frame][     Length         ][Terminal Id][Command Word][Frame Source][Transport Type][Data ID/Command][Record Number][End Identifier][         Checksum       ]
+ 2 Bytes      2 Bytes (Big Endian)  4 Bytes      1 Byte        1 Byte        1 Byte          Many Bytes       1 Byte         2 Bytes         2 + 2 Bytes (Big Endian)   
+
+
+    start frame:
+        0x4E, 0x57
+    
+    Length: 
+        total frame length excluding start bytes stored in Big Endian format 
+    
+    Terminal ID (4 bytes)
+        0x00, 0x00, 0x00, 0x00;
+
+    Command word:
+        0x02 = write, set a state for the BMS i.e to turn the MOS on and off
+        0x01 = activation command if BMS is asleep, after sending proceede to any other command.
+        0x03 = read instructions, read BMS identifier data 
+        0x05 = pair frame 
+        0x06 = read all data, reads all data in the identified table at once i.e read data from all registers on the BMS
+  
+    Frame source:
+        0 = relative to both sender and receiver
+        1 = BMS (0x01)
+        2 = Blue Tooth (0x02)
+        3 = PC (0x03) 
+    
+    Transport type 
+        0 = request (0x00)
+        1= reply frame (0x01)
+        2= active reporting (0x03)
+ 
+    
+    Data identifier:
+        The data identifier field is the field that contains diagnostic data from the BMS or write commands to be sent to the BMS.
+        This field has the structure [register, data, data, data ...]
+        The register field denotes the register for retrieving some saved data or some other action.
+        Example:
+            0xAB = charge MOS register 
+            [0xAb, 0x01] = enable charge MOS
+        ** a comprehensive guide to registers and the data they output can be found in the file docs>Communication Protocol>TTL>Protocol Overview 
+
+
+    Record number (4 bytes): 
+    High 1 byte is meaningless and reserved for encryption, last 3 bytes contain the record.
+
+    End identifier: 
+     0x68
+    
+    Checksum:
+        First 2 bytes are reserved for CRC16 which has not yet been implemented in the current protocol version and so are left at 0x00, 0x00
+        Second 2 bytes are the total summation of all bytes in the frame including start bits.
+
+Examples: 
+Mos commands: 
+    Frame [0x4E, 0x57, xx, xx, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, "0xAB", "0x01" , 0x00, 0x00, 0x00, 0x01, 0x68, Checksum] --> enable charge
+    Frame [0x4E, 0x57,xx, xx, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, "0xAC", "0x01" , 0x00, 0x00, 0x00, 0x01, 0x68, Checksum] --> enable discharge 
+    Frame [0x4E, 0x57,xx, xx, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, "0xAB", "0x00" , 0x00, 0x00, 0x00, 0x01, 0x68, Checksum] --> disable charge
+    Frame [0x4E, 0x57,xx, xx, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, "0xAC", "0x00" , 0x00, 0x00, 0x00, 0x01, 0x68, Checksum] --> disable discharge 
+    xx, xx = length High Byte, Low Byte (big endian), check sum = 0x00, 0x00, High bit, Low Bit (big endian), check sum = sum of all bits in frame including start bits, CRC16 High and Low note used 
+
+Send all command:
+    command used to read all data registers at once
+    0x4E, 0x57, 0x00, 0x13, 0x00, 0x00, 0x00, 0x00, 0x06, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x68, 0x00, 0x00, 0x01, 0x29
+    start     |  Length   |Terminal Id             | CW  |FS   |TT   |DaID| |Record Number        | |End| |Checksum            |
+
